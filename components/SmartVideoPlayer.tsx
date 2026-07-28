@@ -20,6 +20,22 @@ export type SmartVideoPlayerProps = {
   muted?: boolean;
   controls?: boolean;
   whitelistKeywords?: readonly string[];
+  /**
+   * When true (default), the iframe is rendered inside a `sandbox` attribute
+   * that withholds `allow-popups` and `allow-top-navigation`. This is the only
+   * browser-level mechanism that blocks cross-origin popunders. Some
+   * providers detect the sandbox and refuse to play; the user-facing
+   * overlay tells the user to switch server instead of disabling the
+   * sandbox globally.
+   */
+  sandboxIframe?: boolean;
+  /**
+   * When true, a global popup / popunder blocker is installed while this
+   * player is mounted. The blocker hooks `window.open`, `location.assign`,
+   * `location.replace`, and watches for top-frame navigation. It is a
+   * best-effort supplement to the iframe sandbox.
+   */
+  enableAdBlocker?: boolean;
 };
 
 type SharedPlayerProps = {
@@ -35,6 +51,9 @@ type IframePlayerProps = {
   src: string;
   title: string;
   whitelistKeywords: readonly string[];
+  sandboxIframe: boolean;
+  enableAdBlocker: boolean;
+  onBlockedNavigation?: (info: BlockedNavigationInfo) => void;
 };
 
 const VIDEO_EXTENSIONS = ['.mp4', '.webm', '.mkv', '.avi', '.mov', '.flv'];
@@ -54,7 +73,16 @@ export const IFRAME_WHITELIST_KEYWORDS: readonly string[] = [
   'm3u8',
 ] as const;
 
-const IFRAME_ALLOW = 'autoplay; encrypted-media; fullscreen; picture-in-picture';
+const IFRAME_ALLOW = 'autoplay; encrypted-media; fullscreen; picture-in-picture; accelerometer; gyroscope';
+
+// Sandbox values — both with and without `allow-popups`. The strict variant
+// is what blocks popunders at the browser level. The permissive one is kept
+// as a last-resort fallback for providers that detect the sandbox and refuse
+// to play.
+const SANDBOX_STRICT =
+  'allow-scripts allow-same-origin allow-forms allow-presentation allow-popups-to-escape-sandbox allow-downloads';
+const SANDBOX_PERMISSIVE =
+  'allow-scripts allow-same-origin allow-forms allow-popups allow-presentation allow-popups-to-escape-sandbox allow-downloads';
 
 function cn(...classes: Array<string | false | null | undefined>) {
   return classes.filter(Boolean).join(' ');
@@ -146,6 +174,66 @@ function ErrorOverlay({
         <p className="text-base font-semibold text-red-300">{title}</p>
         <p className="mt-2 text-sm leading-6 text-red-100/90">{message}</p>
       </div>
+    </div>
+  );
+}
+
+function SandboxWarningBanner({
+  detected,
+  onDisableSandbox,
+}: {
+  detected: boolean;
+  onDisableSandbox: () => void;
+}) {
+  if (!detected) {
+    return null;
+  }
+
+  return (
+    <div className="absolute left-3 right-3 top-3 z-30 flex flex-col gap-2 rounded-lg border border-amber-400/40 bg-black/85 px-3 py-2 text-xs text-amber-200 backdrop-blur">
+      <p className="font-semibold">Nguồn này phát hiện sandbox và từ chối phát.</p>
+      <p className="text-[11px] leading-snug text-amber-100/80">
+        Chế độ chặn quảng cáo đang bật. Bạn có thể chuyển sang server khác (Videasy, 2Embed, Vidsrc.me) hoặc
+        tạm thời tắt sandbox cho server này.
+      </p>
+      <button
+        type="button"
+        onClick={onDisableSandbox}
+        className="self-start rounded bg-amber-500/20 px-2 py-1 text-[11px] font-semibold text-amber-100 transition hover:bg-amber-500/40"
+      >
+        Tắt sandbox cho lần phát này
+      </button>
+    </div>
+  );
+}
+
+function BlockedNotice({
+  count,
+  onDismiss,
+}: {
+  count: number;
+  onDismiss: () => void;
+}) {
+  if (count <= 0) {
+    return null;
+  }
+
+  return (
+    <div className="absolute bottom-3 right-3 z-30 flex items-center gap-2 rounded-lg border border-emerald-500/40 bg-black/85 px-3 py-2 text-xs text-emerald-200 backdrop-blur">
+      <span className="inline-flex h-5 w-5 items-center justify-center rounded-full bg-emerald-500/30 text-emerald-100">
+        ✓
+      </span>
+      <span>
+        Đã chặn <strong>{count}</strong> pop-up / popunder quảng cáo
+      </span>
+      <button
+        type="button"
+        onClick={onDismiss}
+        className="ml-1 rounded px-1 text-emerald-200/70 hover:text-emerald-100"
+        aria-label="Đóng thông báo"
+      >
+        ✕
+      </button>
     </div>
   );
 }
@@ -322,13 +410,24 @@ function HlsPlayer({ src, title, poster, autoPlay, muted, controls }: SharedPlay
   );
 }
 
-function IframePlayer({ src, title, whitelistKeywords }: IframePlayerProps) {
+function IframePlayer({
+  src,
+  title,
+  whitelistKeywords,
+  sandboxIframe,
+  enableAdBlocker,
+  onBlockedNavigation,
+}: IframePlayerProps) {
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const wrapperRef = useRef<HTMLDivElement | null>(null);
   const lastPlayerInteractionRef = useRef(0);
   const [isLoading, setIsLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [showClickOverlay, setShowClickOverlay] = useState(true);
+  const [sandboxDisabled, setSandboxDisabled] = useState(false);
+  const [sandboxDetected, setSandboxDetected] = useState(false);
+  const [blockedCount, setBlockedCount] = useState(0);
+  const [showBlockedNotice, setShowBlockedNotice] = useState(false);
 
   const isTrustedSource = useMemo(
     () => isAllowedIframeUrl(src, whitelistKeywords),
@@ -340,6 +439,9 @@ function IframePlayer({ src, title, whitelistKeywords }: IframePlayerProps) {
       setIsLoading(true);
       setError(null);
       setShowClickOverlay(true);
+      setSandboxDetected(false);
+      setBlockedCount(0);
+      setShowBlockedNotice(false);
     }, 0);
 
     return () => {
@@ -366,6 +468,86 @@ function IframePlayer({ src, title, whitelistKeywords }: IframePlayerProps) {
       window.clearTimeout(warningTimer);
     };
   }, [isTrustedSource, src]);
+
+  // Install the global ad blocker for the lifetime of this player.
+  useEffect(() => {
+    if (!enableAdBlocker || typeof window === 'undefined') {
+      return;
+    }
+
+    let dispose: (() => void) | null = null;
+
+    void import('../lib/adBlocker').then((mod) => {
+      dispose = mod.installAdBlocker({
+        whitelistKeywords: whitelistKeywords,
+        onBlocked: (info) => {
+          setBlockedCount((c) => c + 1);
+          setShowBlockedNotice(true);
+          onBlockedNavigation?.({
+            url: info.url ?? '',
+            host: info.host ?? '',
+            reason: `AdBlocker (${info.type})`,
+          });
+        },
+      });
+    });
+
+    return () => {
+      dispose?.();
+    };
+  }, [enableAdBlocker, whitelistKeywords, onBlockedNavigation]);
+
+  // Watch for "Sandbox Detected" or "Sandboxing is not allowed!" inside the
+  // iframe. Same-origin iframes expose `contentDocument`; cross-origin ones
+  // don't, in which case the onLoad error-detection below picks it up.
+  useEffect(() => {
+    const iframe = iframeRef.current;
+
+    if (!iframe) {
+      return;
+    }
+
+    let cancelled = false;
+
+    const detect = () => {
+      if (cancelled) {
+        return;
+      }
+
+      try {
+        const doc = iframe.contentDocument;
+
+        if (doc && doc.body) {
+          const text = (doc.body.innerText || '').toLowerCase();
+
+          if (
+            text.includes('sandbox detected') ||
+            text.includes('sandboxing is not allowed') ||
+            text.includes('iframe sandbox detected')
+          ) {
+            setSandboxDetected(true);
+            onBlockedNavigation?.({
+              url: src,
+              host: getHost(src),
+              reason: 'Provider detected iframe sandbox and refused to play.',
+            });
+          }
+        }
+      } catch {
+        // cross-origin — expected. The provider is cross-origin, so we can't
+        // inspect its DOM. The onLoad probe below covers the most common case.
+      }
+    };
+
+    const detectTimer = window.setTimeout(detect, 2000);
+    const detectTimer2 = window.setTimeout(detect, 4000);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(detectTimer);
+      window.clearTimeout(detectTimer2);
+    };
+  }, [src, onBlockedNavigation, sandboxDisabled]);
 
   useEffect(() => {
     const iframe = iframeRef.current;
@@ -394,6 +576,7 @@ function IframePlayer({ src, title, whitelistKeywords }: IframePlayerProps) {
           };
 
           logBlockedNavigation(blockedInfo);
+          onBlockedNavigation?.(blockedInfo);
           iframe.src = 'about:blank';
           setError('Blocked same-origin iframe navigation to a non-whitelisted host.');
           setIsLoading(false);
@@ -422,6 +605,9 @@ function IframePlayer({ src, title, whitelistKeywords }: IframePlayerProps) {
           };
 
           logBlockedNavigation(blockedInfo);
+          onBlockedNavigation?.(blockedInfo);
+          setBlockedCount((c) => c + 1);
+          setShowBlockedNotice(true);
           return null;
         }) as Window['open'];
 
@@ -432,11 +618,13 @@ function IframePlayer({ src, title, whitelistKeywords }: IframePlayerProps) {
             return originalAssign?.(nextUrl);
           }
 
-          logBlockedNavigation({
+          const blockedInfo = {
             url: normalizedUrl,
             host: getHost(normalizedUrl),
             reason: 'Blocked location.assign from same-origin iframe.',
-          });
+          };
+          logBlockedNavigation(blockedInfo);
+          onBlockedNavigation?.(blockedInfo);
         }) as Location['assign'];
 
         frameWindow.location.replace = ((nextUrl: string | URL) => {
@@ -446,12 +634,35 @@ function IframePlayer({ src, title, whitelistKeywords }: IframePlayerProps) {
             return originalReplace?.(normalizedUrl);
           }
 
-          logBlockedNavigation({
+          const blockedInfo = {
             url: normalizedUrl,
             host: getHost(normalizedUrl),
             reason: 'Blocked location.replace from same-origin iframe.',
-          });
+          };
+          logBlockedNavigation(blockedInfo);
+          onBlockedNavigation?.(blockedInfo);
         }) as Location['replace'];
+
+        // Try to neuter common popunder scripts (best effort, same-origin only).
+        try {
+          const doc = frameWindow.document;
+          const scripts = doc.querySelectorAll('script');
+          scripts.forEach((s) => {
+            const text = s.textContent || '';
+            if (
+              /window\.open\s*\(/.test(text) ||
+              /popunder/i.test(text) ||
+              /adsbygoogle/i.test(text) ||
+              /adsterra/i.test(text) ||
+              /monetag/i.test(text)
+            ) {
+              s.textContent = '';
+              s.remove();
+            }
+          });
+        } catch {
+          /* same-origin only */
+        }
 
         frameWindow.__smartVideoPlayerGuarded = true;
       } catch (guardError) {
@@ -465,7 +676,7 @@ function IframePlayer({ src, title, whitelistKeywords }: IframePlayerProps) {
     };
 
     applySameOriginGuards();
-  }, [src, whitelistKeywords]);
+  }, [src, whitelistKeywords, onBlockedNavigation]);
 
   useEffect(() => {
     const handleMessage = (event: MessageEvent) => {
@@ -473,6 +684,11 @@ function IframePlayer({ src, title, whitelistKeywords }: IframePlayerProps) {
 
       if (originHost && !isAllowedIframeUrl(event.origin, whitelistKeywords)) {
         logBlockedNavigation({
+          url: event.origin,
+          host: originHost,
+          reason: 'Received postMessage from a non-whitelisted origin.',
+        });
+        onBlockedNavigation?.({
           url: event.origin,
           host: originHost,
           reason: 'Received postMessage from a non-whitelisted origin.',
@@ -491,7 +707,7 @@ function IframePlayer({ src, title, whitelistKeywords }: IframePlayerProps) {
     return () => {
       window.removeEventListener('message', handleMessage);
     };
-  }, [whitelistKeywords]);
+  }, [whitelistKeywords, onBlockedNavigation]);
 
   useEffect(() => {
     const originalWindowOpen = window.open.bind(window);
@@ -501,12 +717,15 @@ function IframePlayer({ src, title, whitelistKeywords }: IframePlayerProps) {
       const withinPlayerGestureWindow = Date.now() - lastPlayerInteractionRef.current < 1500;
 
       if (withinPlayerGestureWindow && nextUrl && !isAllowedIframeUrl(nextUrl, whitelistKeywords)) {
-        logBlockedNavigation({
+        const info: BlockedNavigationInfo = {
           url: nextUrl,
           host: getHost(nextUrl),
           reason: 'Blocked top-window popup attempt during player interaction.',
-        });
-
+        };
+        logBlockedNavigation(info);
+        onBlockedNavigation?.(info);
+        setBlockedCount((c) => c + 1);
+        setShowBlockedNotice(true);
         return null;
       }
 
@@ -516,7 +735,10 @@ function IframePlayer({ src, title, whitelistKeywords }: IframePlayerProps) {
     return () => {
       window.open = originalWindowOpen;
     };
-  }, [whitelistKeywords]);
+  }, [whitelistKeywords, onBlockedNavigation]);
+
+  const useSandbox = sandboxIframe && !sandboxDisabled;
+  const sandboxValue = useSandbox ? SANDBOX_STRICT : sandboxIframe ? SANDBOX_PERMISSIVE : undefined;
 
   return (
     <div
@@ -534,10 +756,14 @@ function IframePlayer({ src, title, whitelistKeywords }: IframePlayerProps) {
         />
       )}
 
-      {/* Blocking pop-ups from a cross-origin iframe cannot be done reliably on the web.
-          This player intentionally does NOT use `sandbox` because many streaming sources
-          break under sandbox restrictions. The logic below only logs/blocks what is
-          observable in same-origin cases or via cooperative postMessage integrations. */}
+      <SandboxWarningBanner
+        detected={sandboxDetected}
+        onDisableSandbox={() => {
+          setSandboxDisabled(true);
+          setSandboxDetected(false);
+          setIsLoading(true);
+        }}
+      />
 
       {!isTrustedSource && !error && (
         <div className="absolute left-3 right-3 top-3 z-20 rounded-lg border border-amber-400/30 bg-black/70 px-3 py-2 text-xs text-amber-200 backdrop-blur">
@@ -568,8 +794,9 @@ function IframePlayer({ src, title, whitelistKeywords }: IframePlayerProps) {
         className="h-full w-full border-0"
         loading="lazy"
         allow={IFRAME_ALLOW}
+        sandbox={sandboxValue}
         allowFullScreen
-        referrerPolicy="strict-origin-when-cross-origin"
+        referrerPolicy="no-referrer"
         onLoad={() => {
           setIsLoading(false);
 
@@ -595,6 +822,13 @@ function IframePlayer({ src, title, whitelistKeywords }: IframePlayerProps) {
           }
         }}
       />
+
+      {showBlockedNotice && (
+        <BlockedNotice
+          count={blockedCount}
+          onDismiss={() => setShowBlockedNotice(false)}
+        />
+      )}
     </div>
   );
 }
@@ -608,8 +842,12 @@ export default function SmartVideoPlayer({
   muted = false,
   controls = true,
   whitelistKeywords = IFRAME_WHITELIST_KEYWORDS,
+  sandboxIframe = true,
+  enableAdBlocker = true,
 }: SmartVideoPlayerProps) {
   const type = useMemo(() => detectType(src), [src]);
+
+  const [, setBlockedCount] = useState(0);
 
   if (!src) {
     return <EmptyState />;
@@ -624,7 +862,14 @@ export default function SmartVideoPlayer({
       data-player-type={type}
     >
       {type === 'iframe' && (
-        <IframePlayer src={src} title={title} whitelistKeywords={whitelistKeywords} />
+        <IframePlayer
+          src={src}
+          title={title}
+          whitelistKeywords={whitelistKeywords}
+          sandboxIframe={sandboxIframe}
+          enableAdBlocker={enableAdBlocker}
+          onBlockedNavigation={() => setBlockedCount((c) => c + 1)}
+        />
       )}
 
       {type === 'hls' && (

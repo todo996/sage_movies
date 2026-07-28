@@ -5,6 +5,7 @@ import ErrorBoundary from '../components/ErrorBoundary';
 import { AppProvider } from '../lib/context/AppContext';
 import { WebVitals } from '../components/WebVitals';
 import { WebSiteStructuredData, OrganizationStructuredData } from '../components/StructuredData';
+import AdBlockerMount from '../components/AdBlockerMount';
 
 export const metadata: Metadata = {
   title: {
@@ -81,6 +82,7 @@ export default function RootLayout({ children }: RootLayoutProps) {
         <OrganizationStructuredData />
       </head>
       <body className="bg-netflix-black text-white min-h-screen font-sans">
+        <AdBlockerMount />
         <ErrorBoundary>
           <AppProvider>
             <WebVitals />

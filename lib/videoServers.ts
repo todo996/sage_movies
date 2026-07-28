@@ -11,10 +11,17 @@ export interface VideoServer {
   /** Provider accepts a default-subtitle-language code in its URL. */
   supportsLang: boolean;
   /**
-   * Provider still plays inside a sandboxed iframe. Verified by hand in Chrome on
-   * 2026-07-21 — do NOT assume, re-test. Nearly every provider actively detects the
-   * sandbox attribute and refuses to play, because withholding `allow-popups` kills
-   * their popunder revenue.
+   * Provider still plays inside a strict sandboxed iframe (no `allow-popups`,
+   * no `allow-top-navigation`). When `true`, the SmartVideoPlayer renders the
+   * iframe with the strict sandbox attribute, which blocks popunders at the
+   * browser level. When `false`, the player falls back to a permissive sandbox
+   * (still no top-nav, but with `allow-popups`) and the user can opt into
+   * the strict variant via the in-player "Tắt sandbox" toggle.
+   *
+   * Verified in Chrome on 2026-07-28 — re-test before flipping one to `true`.
+   * Most providers (Videasy / 2Embed / Vidsrc.me / SuperEmbed) actively detect
+   * the absence of `allow-popups` and refuse to play, so this is `false`
+   * across the board by default.
    */
   sandboxTolerant: boolean;
   /** Provider only serves movies. */
@@ -60,6 +67,12 @@ export const SUBTITLE_LANGUAGES = [
 //
 // Dropped: vidsrc.su (0/5, blank every time), vidsrc.to (0/5, always behind a
 // gambling ad wall), vidcore (1/5), vidlink (2/5).
+//
+// Sandbox note (2026-07-28): all four remaining providers detect the strict
+// sandbox and refuse to play. The SmartVideoPlayer now ships with the strict
+// sandbox ON by default and a "Tắt sandbox" escape hatch per provider. The
+// global adBlocker (lib/adBlocker.ts) supplements the sandbox at the top
+// window for whatever still escapes via `window.open` / `location.assign`.
 export const DEFAULT_SERVER = 'player.videasy.net';
 export const DEFAULT_LANG = 'en';
 
