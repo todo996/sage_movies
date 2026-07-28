@@ -21,19 +21,20 @@ export type SmartVideoPlayerProps = {
   controls?: boolean;
   whitelistKeywords?: readonly string[];
   /**
-   * When true (default), the iframe is rendered inside a `sandbox` attribute
-   * that withholds `allow-popups` and `allow-top-navigation`. This is the only
-   * browser-level mechanism that blocks cross-origin popunders. Some
-   * providers detect the sandbox and refuse to play; the user-facing
-   * overlay tells the user to switch server instead of disabling the
-   * sandbox globally.
+   * When true (default), iframe sources are routed through
+   * `/api/video-proxy?url=…`. The proxy fetches the embed HTML server-side,
+   * injects a defensive script that overrides `window.open`, and returns
+   * the cleaned HTML from our own origin. This is the only way to keep
+   * the player working AND block popunders — sandboxing the cross-origin
+   * embed directly causes every provider to detect the sandbox and refuse
+   * to play.
    */
-  sandboxIframe?: boolean;
+  proxyIframe?: boolean;
   /**
    * When true, a global popup / popunder blocker is installed while this
    * player is mounted. The blocker hooks `window.open`, `location.assign`,
    * `location.replace`, and watches for top-frame navigation. It is a
-   * best-effort supplement to the iframe sandbox.
+   * best-effort supplement to the proxy.
    */
   enableAdBlocker?: boolean;
 };
@@ -51,7 +52,7 @@ type IframePlayerProps = {
   src: string;
   title: string;
   whitelistKeywords: readonly string[];
-  sandboxIframe: boolean;
+  proxyIframe: boolean;
   enableAdBlocker: boolean;
   onBlockedNavigation?: (info: BlockedNavigationInfo) => void;
 };
@@ -75,14 +76,16 @@ export const IFRAME_WHITELIST_KEYWORDS: readonly string[] = [
 
 const IFRAME_ALLOW = 'autoplay; encrypted-media; fullscreen; picture-in-picture; accelerometer; gyroscope';
 
-// Sandbox values — both with and without `allow-popups`. The strict variant
-// is what blocks popunders at the browser level. The permissive one is kept
-// as a last-resort fallback for providers that detect the sandbox and refuse
-// to play.
+// We proxy iframe sources through /api/video-proxy, so the iframe is
+// served from our own origin. That means we can sandbox strictly without
+// the provider being able to detect the sandbox (it sees our own URL,
+// not the upstream). With `allow-scripts allow-same-origin`, the page's
+// defensive script (injected by the proxy) can run and override
+// `window.open` non-configurably. We withhold `allow-popups` and
+// `allow-top-navigation` for the belt-and-braces case where a provider
+// tries to call window.open before the defensive script runs.
 const SANDBOX_STRICT =
   'allow-scripts allow-same-origin allow-forms allow-presentation allow-popups-to-escape-sandbox allow-downloads';
-const SANDBOX_PERMISSIVE =
-  'allow-scripts allow-same-origin allow-forms allow-popups allow-presentation allow-popups-to-escape-sandbox allow-downloads';
 
 function cn(...classes: Array<string | false | null | undefined>) {
   return classes.filter(Boolean).join(' ');
@@ -102,6 +105,20 @@ function getHost(url: string) {
   } catch {
     return '';
   }
+}
+
+/**
+ * Route an iframe embed URL through our server-side proxy. The proxy
+ * fetches the upstream HTML, strips popunder scripts, injects a defensive
+ * script that non-configurably overrides `window.open`, and returns the
+ * cleaned HTML — so the iframe ends up running on our own origin and we
+ * can sandbox it without the provider refusing to play.
+ */
+export function proxyEmbedUrl(src: string): string {
+  if (!src) return src;
+  if (src.startsWith('/api/video-proxy')) return src;
+  if (src.startsWith('data:') || src.startsWith('blob:')) return src;
+  return `/api/video-proxy?url=${encodeURIComponent(src)}`;
 }
 
 export function detectType(url: string): SmartVideoType {
@@ -174,35 +191,6 @@ function ErrorOverlay({
         <p className="text-base font-semibold text-red-300">{title}</p>
         <p className="mt-2 text-sm leading-6 text-red-100/90">{message}</p>
       </div>
-    </div>
-  );
-}
-
-function SandboxWarningBanner({
-  detected,
-  onDisableSandbox,
-}: {
-  detected: boolean;
-  onDisableSandbox: () => void;
-}) {
-  if (!detected) {
-    return null;
-  }
-
-  return (
-    <div className="absolute left-3 right-3 top-3 z-30 flex flex-col gap-2 rounded-lg border border-amber-400/40 bg-black/85 px-3 py-2 text-xs text-amber-200 backdrop-blur">
-      <p className="font-semibold">Nguồn này phát hiện sandbox và từ chối phát.</p>
-      <p className="text-[11px] leading-snug text-amber-100/80">
-        Chế độ chặn quảng cáo đang bật. Bạn có thể chuyển sang server khác (Videasy, 2Embed, Vidsrc.me) hoặc
-        tạm thời tắt sandbox cho server này.
-      </p>
-      <button
-        type="button"
-        onClick={onDisableSandbox}
-        className="self-start rounded bg-amber-500/20 px-2 py-1 text-[11px] font-semibold text-amber-100 transition hover:bg-amber-500/40"
-      >
-        Tắt sandbox cho lần phát này
-      </button>
     </div>
   );
 }
@@ -414,7 +402,7 @@ function IframePlayer({
   src,
   title,
   whitelistKeywords,
-  sandboxIframe,
+  proxyIframe,
   enableAdBlocker,
   onBlockedNavigation,
 }: IframePlayerProps) {
@@ -424,10 +412,13 @@ function IframePlayer({
   const [isLoading, setIsLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [showClickOverlay, setShowClickOverlay] = useState(true);
-  const [sandboxDisabled, setSandboxDisabled] = useState(false);
-  const [sandboxDetected, setSandboxDetected] = useState(false);
   const [blockedCount, setBlockedCount] = useState(0);
   const [showBlockedNotice, setShowBlockedNotice] = useState(false);
+
+  // Route through the proxy. When `proxyIframe` is true the URL points to
+  // our own origin, so the iframe can be sandboxed without the provider
+  // detecting the sandbox attribute.
+  const proxiedSrc = useMemo(() => (proxyIframe ? proxyEmbedUrl(src) : src), [src, proxyIframe]);
 
   const isTrustedSource = useMemo(
     () => isAllowedIframeUrl(src, whitelistKeywords),
@@ -439,7 +430,6 @@ function IframePlayer({
       setIsLoading(true);
       setError(null);
       setShowClickOverlay(true);
-      setSandboxDetected(false);
       setBlockedCount(0);
       setShowBlockedNotice(false);
     }, 0);
@@ -448,26 +438,6 @@ function IframePlayer({
       window.clearTimeout(resetTimer);
     };
   }, [src]);
-
-  useEffect(() => {
-    if (isTrustedSource) {
-      return;
-    }
-
-    const blockedInfo = {
-      url: src,
-      host: getHost(src),
-      reason: 'Initial iframe URL is outside the reference whitelist. Allowing playback and logging only.',
-    };
-
-    const warningTimer = window.setTimeout(() => {
-      logBlockedNavigation(blockedInfo);
-    }, 0);
-
-    return () => {
-      window.clearTimeout(warningTimer);
-    };
-  }, [isTrustedSource, src]);
 
   // Install the global ad blocker for the lifetime of this player.
   useEffect(() => {
@@ -496,187 +466,6 @@ function IframePlayer({
       dispose?.();
     };
   }, [enableAdBlocker, whitelistKeywords, onBlockedNavigation]);
-
-  // Watch for "Sandbox Detected" or "Sandboxing is not allowed!" inside the
-  // iframe. Same-origin iframes expose `contentDocument`; cross-origin ones
-  // don't, in which case the onLoad error-detection below picks it up.
-  useEffect(() => {
-    const iframe = iframeRef.current;
-
-    if (!iframe) {
-      return;
-    }
-
-    let cancelled = false;
-
-    const detect = () => {
-      if (cancelled) {
-        return;
-      }
-
-      try {
-        const doc = iframe.contentDocument;
-
-        if (doc && doc.body) {
-          const text = (doc.body.innerText || '').toLowerCase();
-
-          if (
-            text.includes('sandbox detected') ||
-            text.includes('sandboxing is not allowed') ||
-            text.includes('iframe sandbox detected')
-          ) {
-            setSandboxDetected(true);
-            onBlockedNavigation?.({
-              url: src,
-              host: getHost(src),
-              reason: 'Provider detected iframe sandbox and refused to play.',
-            });
-          }
-        }
-      } catch {
-        // cross-origin — expected. The provider is cross-origin, so we can't
-        // inspect its DOM. The onLoad probe below covers the most common case.
-      }
-    };
-
-    const detectTimer = window.setTimeout(detect, 2000);
-    const detectTimer2 = window.setTimeout(detect, 4000);
-
-    return () => {
-      cancelled = true;
-      window.clearTimeout(detectTimer);
-      window.clearTimeout(detectTimer2);
-    };
-  }, [src, onBlockedNavigation, sandboxDisabled]);
-
-  useEffect(() => {
-    const iframe = iframeRef.current;
-
-    if (!iframe) {
-      return;
-    }
-
-    const applySameOriginGuards = () => {
-      try {
-        const frameWindow = iframe.contentWindow as
-          | (Window & { __smartVideoPlayerGuarded?: boolean })
-          | null;
-
-        if (!frameWindow) {
-          return;
-        }
-
-        const currentUrl = frameWindow.location?.href;
-
-        if (currentUrl && !isAllowedIframeUrl(currentUrl, whitelistKeywords)) {
-          const blockedInfo = {
-            url: currentUrl,
-            host: getHost(currentUrl),
-            reason: 'Detected same-origin iframe navigation outside the whitelist.',
-          };
-
-          logBlockedNavigation(blockedInfo);
-          onBlockedNavigation?.(blockedInfo);
-          iframe.src = 'about:blank';
-          setError('Blocked same-origin iframe navigation to a non-whitelisted host.');
-          setIsLoading(false);
-          return;
-        }
-
-        if (frameWindow.__smartVideoPlayerGuarded) {
-          return;
-        }
-
-        const originalOpen = frameWindow.open?.bind(frameWindow);
-        const originalAssign = frameWindow.location.assign?.bind(frameWindow.location);
-        const originalReplace = frameWindow.location.replace?.bind(frameWindow.location);
-
-        frameWindow.open = ((url?: string | URL, target?: string, features?: string) => {
-          const nextUrl = typeof url === 'string' ? url : url?.toString() ?? '';
-
-          if (!nextUrl || isAllowedIframeUrl(nextUrl, whitelistKeywords)) {
-            return originalOpen ? originalOpen(url as string | URL | undefined, target, features) : null;
-          }
-
-          const blockedInfo = {
-            url: nextUrl,
-            host: getHost(nextUrl),
-            reason: 'Blocked window.open from same-origin iframe.',
-          };
-
-          logBlockedNavigation(blockedInfo);
-          onBlockedNavigation?.(blockedInfo);
-          setBlockedCount((c) => c + 1);
-          setShowBlockedNotice(true);
-          return null;
-        }) as Window['open'];
-
-        frameWindow.location.assign = ((nextUrl: string | URL) => {
-          const normalizedUrl = typeof nextUrl === 'string' ? nextUrl : nextUrl.toString();
-
-          if (isAllowedIframeUrl(normalizedUrl, whitelistKeywords)) {
-            return originalAssign?.(nextUrl);
-          }
-
-          const blockedInfo = {
-            url: normalizedUrl,
-            host: getHost(normalizedUrl),
-            reason: 'Blocked location.assign from same-origin iframe.',
-          };
-          logBlockedNavigation(blockedInfo);
-          onBlockedNavigation?.(blockedInfo);
-        }) as Location['assign'];
-
-        frameWindow.location.replace = ((nextUrl: string | URL) => {
-          const normalizedUrl = typeof nextUrl === 'string' ? nextUrl : nextUrl.toString();
-
-          if (isAllowedIframeUrl(normalizedUrl, whitelistKeywords)) {
-            return originalReplace?.(normalizedUrl);
-          }
-
-          const blockedInfo = {
-            url: normalizedUrl,
-            host: getHost(normalizedUrl),
-            reason: 'Blocked location.replace from same-origin iframe.',
-          };
-          logBlockedNavigation(blockedInfo);
-          onBlockedNavigation?.(blockedInfo);
-        }) as Location['replace'];
-
-        // Try to neuter common popunder scripts (best effort, same-origin only).
-        try {
-          const doc = frameWindow.document;
-          const scripts = doc.querySelectorAll('script');
-          scripts.forEach((s) => {
-            const text = s.textContent || '';
-            if (
-              /window\.open\s*\(/.test(text) ||
-              /popunder/i.test(text) ||
-              /adsbygoogle/i.test(text) ||
-              /adsterra/i.test(text) ||
-              /monetag/i.test(text)
-            ) {
-              s.textContent = '';
-              s.remove();
-            }
-          });
-        } catch {
-          /* same-origin only */
-        }
-
-        frameWindow.__smartVideoPlayerGuarded = true;
-      } catch (guardError) {
-        console.info(
-          '[SmartVideoPlayer] Cross-origin iframe detected. Popup blocking on the web is best effort only and cannot be enforced reliably without same-origin access or a proxy.',
-          guardError
-        );
-      } finally {
-        setIsLoading(false);
-      }
-    };
-
-    applySameOriginGuards();
-  }, [src, whitelistKeywords, onBlockedNavigation]);
 
   useEffect(() => {
     const handleMessage = (event: MessageEvent) => {
@@ -737,9 +526,6 @@ function IframePlayer({
     };
   }, [whitelistKeywords, onBlockedNavigation]);
 
-  const useSandbox = sandboxIframe && !sandboxDisabled;
-  const sandboxValue = useSandbox ? SANDBOX_STRICT : sandboxIframe ? SANDBOX_PERMISSIVE : undefined;
-
   return (
     <div
       ref={wrapperRef}
@@ -751,23 +537,14 @@ function IframePlayer({
       {isLoading && <LoadingOverlay label="Dang tai iframe..." />}
       {error && (
         <ErrorOverlay
-          title="Canh bao dieu huong iframe"
-          message={`${error} Tren web, viec chan pop-up chi mang tinh best effort do gioi han same-origin policy.`}
+          title="Canh bao"
+          message={error}
         />
       )}
 
-      <SandboxWarningBanner
-        detected={sandboxDetected}
-        onDisableSandbox={() => {
-          setSandboxDisabled(true);
-          setSandboxDetected(false);
-          setIsLoading(true);
-        }}
-      />
-
       {!isTrustedSource && !error && (
         <div className="absolute left-3 right-3 top-3 z-20 rounded-lg border border-amber-400/30 bg-black/70 px-3 py-2 text-xs text-amber-200 backdrop-blur">
-          Nguon iframe nay nam ngoai whitelist tham khao. Player van cho phep phat, nhung viec chan pop-up chi o muc best effort.
+          Nguon iframe nam ngoai whitelist tham khao. Trinh phat van cho phep phat qua proxy.
         </div>
       )}
 
@@ -776,7 +553,6 @@ function IframePlayer({
           type="button"
           className="absolute inset-0 z-10 flex items-center justify-center bg-black/20 text-white transition hover:bg-black/10"
           onClick={() => {
-            console.debug('[SmartVideoPlayer] Overlay click captured before enabling iframe interaction.');
             setShowClickOverlay(false);
           }}
           aria-label="Tap to start interacting with the iframe player"
@@ -789,37 +565,16 @@ function IframePlayer({
 
       <iframe
         ref={iframeRef}
-        src={src}
+        src={proxiedSrc}
         title={title}
         className="h-full w-full border-0"
         loading="lazy"
         allow={IFRAME_ALLOW}
-        sandbox={sandboxValue}
+        sandbox={SANDBOX_STRICT}
         allowFullScreen
         referrerPolicy="no-referrer"
         onLoad={() => {
           setIsLoading(false);
-
-          try {
-            const currentUrl = iframeRef.current?.contentWindow?.location?.href;
-
-            if (currentUrl) {
-              console.debug('[SmartVideoPlayer] Iframe loaded URL', currentUrl);
-
-              if (!isAllowedIframeUrl(currentUrl, whitelistKeywords)) {
-                logBlockedNavigation({
-                  url: currentUrl,
-                  host: getHost(currentUrl),
-                  reason: 'Loaded same-origin iframe URL is outside the whitelist.',
-                });
-              }
-            }
-          } catch (loadError) {
-            console.info(
-              '[SmartVideoPlayer] Unable to inspect iframe URL on load because the frame is cross-origin.',
-              loadError
-            );
-          }
         }}
       />
 
@@ -842,12 +597,10 @@ export default function SmartVideoPlayer({
   muted = false,
   controls = true,
   whitelistKeywords = IFRAME_WHITELIST_KEYWORDS,
-  sandboxIframe = true,
+  proxyIframe = true,
   enableAdBlocker = true,
 }: SmartVideoPlayerProps) {
   const type = useMemo(() => detectType(src), [src]);
-
-  const [, setBlockedCount] = useState(0);
 
   if (!src) {
     return <EmptyState />;
@@ -866,9 +619,8 @@ export default function SmartVideoPlayer({
           src={src}
           title={title}
           whitelistKeywords={whitelistKeywords}
-          sandboxIframe={sandboxIframe}
+          proxyIframe={proxyIframe}
           enableAdBlocker={enableAdBlocker}
-          onBlockedNavigation={() => setBlockedCount((c) => c + 1)}
         />
       )}
 
