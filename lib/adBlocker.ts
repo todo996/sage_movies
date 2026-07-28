@@ -55,6 +55,8 @@ let installed = false;
 let originalWindowOpen: typeof window.open | null = null;
 let originalLocationAssign: typeof Location.prototype.assign | null = null;
 let originalLocationReplace: typeof Location.prototype.replace | null = null;
+let originalHrefSetter: ((url: string) => void) | null = null;
+let originalHrefDescriptor: PropertyDescriptor | null = null;
 let beforeUnloadHandler: ((event: BeforeUnloadEvent) => void) | null = null;
 let visibilityHandler: (() => void) | null = null;
 let navigationIntervalId: number | null = null;
@@ -168,6 +170,44 @@ export function installAdBlocker(options: AdBlockerOptions = {}): () => void {
     return originalLocationReplace?.call(this, url);
   } as Location['replace'];
 
+  // 2b) Hijack the `Location.prototype.href` setter. This is the vector
+  //     the providers actually use to navigate the parent tab away to an
+  //     ad: the iframe does `window.top.location.href = adUrl`. That
+  //     goes through the setter on Location.prototype.href, which lives
+  //     in the PARENT's JavaScript context. We override the setter here
+  //     so any cross-frame `top.location.href = X` for a non-whitelisted
+  //     URL is silently dropped. Legit in-app navigation is unaffected
+  //     because Next.js uses `history.pushState`, not `location.href`.
+  try {
+    const descriptor = Object.getOwnPropertyDescriptor(Location.prototype, 'href');
+    if (descriptor && descriptor.set && descriptor.configurable !== false) {
+      originalHrefDescriptor = descriptor;
+      originalHrefSetter = descriptor.set;
+      Object.defineProperty(Location.prototype, 'href', {
+        configurable: true,
+        enumerable: descriptor.enumerable,
+        get: descriptor.get,
+        set: function patchedHrefSet(this: Location, url: string | URL) {
+          const nextUrl = resolveUrl(url);
+          const targetHost = this.host;
+          const isCrossFrame = targetHost !== window.location.host;
+
+          if (isCrossFrame && !isWhitelisted(nextUrl, whitelist)) {
+            onBlocked?.({ type: 'location.assign', url: nextUrl, host: getHost(nextUrl) });
+            if (typeof console !== 'undefined') {
+              console.warn('[adBlocker] Blocked top-frame navigation via location.href =', nextUrl);
+            }
+            return;
+          }
+
+          return originalHrefSetter?.call(this, url as string);
+        },
+      });
+    }
+  } catch (hrefError) {
+    console.info('[adBlocker] Could not override Location.prototype.href setter', hrefError);
+  }
+
   // 3) Visibility / focus loss tracker. The most common popunder trick is:
   //    open a new tab (the user's "click" actually landed on the iframe's
   //    anchor), and the original page becomes hidden / loses focus. When we
@@ -266,6 +306,13 @@ export function uninstallAdBlocker(): void {
   if (originalLocationReplace) {
     Location.prototype.replace = originalLocationReplace;
     originalLocationReplace = null;
+  }
+
+  if (originalHrefSetter) {
+    if (originalHrefDescriptor) {
+      Object.defineProperty(Location.prototype, 'href', originalHrefDescriptor);
+    }
+    originalHrefSetter = null;
   }
 
   if (visibilityHandler) {
