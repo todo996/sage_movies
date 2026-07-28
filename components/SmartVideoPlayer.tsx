@@ -1,9 +1,11 @@
 'use client';
 
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import dashjs from 'dashjs';
 import Hls from 'hls.js';
+import type { ResolvedPlaybackSource, ResolvedSubtitleTrack } from '../lib/videoSourceResolver';
 
-export type SmartVideoType = 'iframe' | 'hls' | 'video';
+export type SmartVideoType = 'iframe' | 'hls' | 'video' | 'dash';
 
 export type BlockedNavigationInfo = {
   url: string;
@@ -12,7 +14,9 @@ export type BlockedNavigationInfo = {
 };
 
 export type SmartVideoPlayerProps = {
-  src: string;
+  src?: string;
+  sources?: ResolvedPlaybackSource[];
+  subtitles?: ResolvedSubtitleTrack[];
   title?: string;
   poster?: string;
   className?: string;
@@ -29,6 +33,7 @@ type SharedPlayerProps = {
   autoPlay: boolean;
   muted: boolean;
   controls: boolean;
+  subtitles: ResolvedSubtitleTrack[];
 };
 
 type IframePlayerProps = {
@@ -79,6 +84,10 @@ function getHost(url: string) {
 export function detectType(url: string): SmartVideoType {
   const pathname = getUrlPathname(url);
   const normalizedUrl = url.toLowerCase();
+
+  if (pathname.endsWith('.mpd')) {
+    return 'dash';
+  }
 
   if (pathname.endsWith('.m3u8')) {
     return 'hls';
