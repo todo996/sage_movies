@@ -82,7 +82,9 @@ export const KNOWN_STUDIO_LOGOS: Record<string, StudioInfo> = {
   },
 };
 
-export function getStudioInfo(companies?: { id: number; name: string; logo_path?: string }[]): StudioInfo | null {
+export function getStudioInfo(
+  companies?: { id: number; name: string; logo_path?: string | null }[]
+): StudioInfo | null {
   if (!companies || companies.length === 0) return null;
 
   for (const c of companies) {

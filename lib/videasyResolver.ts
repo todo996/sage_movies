@@ -1,3 +1,4 @@
+import Hashids from 'hashids';
 import { URLSearchParams } from 'url';
 
 export type VideasyMediaType = 'movie' | 'tv';
@@ -217,14 +218,14 @@ function createHashids(
 
   function encodeInternal(values: Array<number | bigint>) {
     let currentAlphabet = [...alphabetChars];
-    const hash = values.reduce(
-      (total, currentValue, index) =>
-        total +
-        (typeof currentValue === 'bigint'
+    const hash = values.reduce<number>((total, currentValue, index) => {
+      const nextValue =
+        typeof currentValue === 'bigint'
           ? Number(currentValue % BigInt(index + 100))
-          : currentValue % (index + 100)),
-      0
-    );
+          : currentValue % (index + 100);
+
+      return total + nextValue;
+    }, 0);
 
     let result = [currentAlphabet[hash % currentAlphabet.length]];
     let lotteryChars = [...result];
@@ -559,7 +560,7 @@ function buildFallbackPayload(input: VideasyResolverInput) {
 }
 
 export function buildVideasyKey(tmdbId: string | number) {
-  const hashids = createHashids();
+  const hashids = new Hashids();
   return hashids.encodeHex(xorTransform(`${tmdbId}${VIDEASY_HASH_SALT}`));
 }
 
