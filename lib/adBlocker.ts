@@ -205,23 +205,33 @@ export function installAdBlocker(options: AdBlockerOptions = {}): () => void {
   // 5) Watch for a top-window navigation that we didn't initiate ourselves.
   //    The poll is cheap (one boolean read per second) and catches the case
   //    where a same-origin iframe successfully calls `window.top.location = …`.
+  //    CRITICAL: only flag CROSS-ORIGIN navigations. Next.js / the user
+  //    navigating between routes on the same origin must never be reverted
+  //    — that was the previous bug where every client-side push to
+  //    `/movie/[id]/...` was sent back to `/` because the movie URL wasn't
+  //    in the embed whitelist.
   if (navigationIntervalId === null) {
+    const ownHost = window.location.host.toLowerCase();
     navigationIntervalId = window.setInterval(() => {
       const w = window as Window & { __sageGuardTopLocation?: string };
       const current = window.location.href;
+      const currentHost = getHost(current);
 
-      if (w.__sageGuardTopLocation && w.__sageGuardTopLocation !== current) {
-        const host = getHost(current);
-        if (host && !isWhitelisted(current, whitelist)) {
-          onBlocked?.({ type: 'visibility.popunder', url: current, host });
-          if (typeof console !== 'undefined') {
-            console.warn('[adBlocker] Reverted top-frame navigation', current);
-          }
-          try {
-            window.history.back();
-          } catch {
-            window.location.href = w.__sageGuardTopLocation;
-          }
+      if (
+        w.__sageGuardTopLocation &&
+        w.__sageGuardTopLocation !== current &&
+        currentHost &&
+        currentHost !== ownHost &&
+        !isWhitelisted(current, whitelist)
+      ) {
+        onBlocked?.({ type: 'visibility.popunder', url: current, host: currentHost });
+        if (typeof console !== 'undefined') {
+          console.warn('[adBlocker] Reverted cross-origin top-frame navigation', current);
+        }
+        try {
+          window.history.back();
+        } catch {
+          window.location.href = w.__sageGuardTopLocation;
         }
       }
 
